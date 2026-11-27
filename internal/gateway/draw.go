@@ -1320,6 +1320,39 @@ func (s *Server) drawOnAccounts(ctx context.Context, r *http.Request, p provider
 		tried(code, err)
 		return p, out, code, time.Time{}, err
 	}
+	cs, refused, back, msg := s.drawingAccounts(r, p, model, d.Model)
+	if refused != 0 {
+		return p, drawn{}, refused, back, errors.New(msg)
+	}
+	cs = probeOne(cs) // of those resting, only the one back soonest (#1799)
+	var out drawn
+	var code int
+	var err error
+	for i, c := range cs {
+		p = c.p
+		tried := sideOf(ctx).try(c)
+		out, code, err = s.draw(ctx, p, model, d)
+		tried(code, err)
+		if err != nil && ctx.Err() == nil {
+			restDrawer(c, code, err.Error())
+		}
+		if err == nil || ctx.Err() != nil || i+1 == len(cs) || !accountRefusedDrawing(code) && !keyLacksModel(code, err) {
+			break
+		}
+	}
+	return p, out, code, time.Time{}, err
+}
+
+// drawingAccounts are the accounts or keys of p (which has some) a request
+// for model that isn't a chat goes over when model is one magpie names
+// itself beside p's chat models (a drawing, a WorkBuddy plan's video), in
+// the order its text requests go over them: an account's own list of
+// models never bars one where it can't name it (listsCantName), an
+// account whose list lacks it is asked last, and those the calling key may
+// not use are left out (#905). With none left it gives the status, when
+// it is back for a cap (else zero), and what the caller is told (asked is
+// the model as the caller named it).
+func (s *Server) drawingAccounts(r *http.Request, p provider.Provider, model, asked string) ([]candidate, int, time.Time, string) {
 	q := p
 	q.Fallback = nil
 	cs := s.candidates(q, model, provider.Chat)
@@ -1348,38 +1381,22 @@ func (s *Server) drawOnAccounts(ctx context.Context, r *http.Request, p provider
 	if keyWho, held := accountHolds(r); held {
 		cs = slices.DeleteFunc(cs, func(c candidate) bool { return !accountAllowed(keyWho, c) })
 		if len(cs) == 0 {
-			return p, drawn{}, http.StatusForbidden, time.Time{}, errors.New(keyAccountsError(keyWho, d.Model))
+			return nil, http.StatusForbidden, time.Time{}, keyAccountsError(keyWho, asked)
 		}
 	}
 	if len(cs) == 0 && slices.ContainsFunc(barred, func(c candidate) bool { return c.capped != nil }) {
 		// every account is held at its usage cap
 		msg, back := cappedError(model, barredOf(barred, q, false, provider.Chat, nil), time.Now())
-		return p, drawn{}, http.StatusTooManyRequests, back, errors.New(msg)
+		return nil, http.StatusTooManyRequests, back, msg
 	}
 	if len(cs) == 0 && len(barred) > 0 {
 		// every key or account is set not to serve the model (#474)
-		return p, drawn{}, http.StatusForbidden, time.Time{}, errors.New(barredError(d.Model, barredOf(barred, q, false, provider.Chat, nil)))
+		return nil, http.StatusForbidden, time.Time{}, barredError(asked, barredOf(barred, q, false, provider.Chat, nil))
 	}
 	if len(cs) == 0 {
 		cs = []candidate{{p: p, model: model, rest: p.ID}}
 	}
-	cs = probeOne(cs) // of those resting, only the one back soonest (#1799)
-	var out drawn
-	var code int
-	var err error
-	for i, c := range cs {
-		p = c.p
-		tried := sideOf(ctx).try(c)
-		out, code, err = s.draw(ctx, p, model, d)
-		tried(code, err)
-		if err != nil && ctx.Err() == nil {
-			restDrawer(c, code, err.Error())
-		}
-		if err == nil || ctx.Err() != nil || i+1 == len(cs) || !accountRefusedDrawing(code) && !keyLacksModel(code, err) {
-			break
-		}
-	}
-	return p, out, code, time.Time{}, err
+	return cs, 0, time.Time{}, ""
 }
 
 // restDrawer rests the image model on c's account when the account is out
@@ -1396,7 +1413,7 @@ func (s *Server) drawOnAccounts(ctx context.Context, r *http.Request, p provider
 // key, a request refused, a vendor down; nor does any on a provider set
 // never to rest for a limit (LimitRestOff).
 func restDrawer(c candidate, code int, msg string) {
-	if c.p.Account == nil || c.p.LimitRestOff || c.model == "" {
+	if c.p.Account == nil || c.p.LimitRestOff || c.model == "" || c.off {
 		return
 	}
 	now := time.Now()
@@ -1787,7 +1804,10 @@ func (s *Server) drawImages(ctx context.Context, p provider.Provider, model stri
 		}
 		// only dall-e gives a URL unless asked; gpt-image turns the field away
 		if strings.Contains(m, "dall-e") || senseNovaDrawer(m) {
-			req["response_format"] = "b64_json"
+			req["response_format"] = imagesFormat(d.Want)
+		}
+		if senseNovaDrawer(m) {
+			senseNovaFields(req, d)
 		}
 		body, _ = json.Marshal(req)
 		ct, url = "application/json", base+"/images/generations"
@@ -1797,7 +1817,8 @@ func (s *Server) drawImages(ctx context.Context, p provider.Provider, model stri
 		// asked for base64
 		req := map[string]any{"model": model, "prompt": d.Prompt, "n": d.N}
 		if senseNovaDrawer(m) {
-			req["response_format"] = "b64_json"
+			req["response_format"] = imagesFormat(d.Want)
+			senseNovaFields(req, d)
 		}
 		for k, v := range map[string]string{"size": size, "quality": d.Quality, "background": d.Background, "output_format": d.Format} {
 			if v != "" {
@@ -1826,7 +1847,7 @@ func (s *Server) drawImages(ctx context.Context, p provider.Provider, model stri
 			}
 		}
 		if strings.Contains(m, "dall-e") {
-			mw.WriteField("response_format", "b64_json")
+			mw.WriteField("response_format", imagesFormat(d.Want))
 		}
 		if p.IsRemoteMagpie() && d.Tier != "" {
 			mw.WriteField("resolution", d.Tier)
@@ -1877,6 +1898,38 @@ func (s *Server) drawImages(ctx context.Context, p provider.Provider, model stri
 // (lileo0668 on Discord).
 func senseNovaDrawer(model string) bool {
 	return strings.Contains(strings.ToLower(model), "sensenova-u1")
+}
+
+// senseNovaOwn are the fields of SenseNova's images API that OpenAI's
+// hasn't, which a caller can only send beside OpenAI's: watermark (a
+// bool, false for none) and prompt_extend (a bool, true by default), as
+// SenseTime's U1.5 Lite Token Plan page documents them (justforlxz on
+// X: the watermark switch did nothing).
+var senseNovaOwn = []string{"watermark", "prompt_extend"}
+
+// senseNovaFields puts the caller's own SenseNova fields in req, as they
+// came: a form's "false" as the bool SenseNova takes. One the caller
+// didn't send is left to SenseNova's default.
+func senseNovaFields(req map[string]any, d drawing) {
+	for _, k := range senseNovaOwn {
+		if v, ok := d.Extra[k]; ok {
+			if d.Form {
+				v = formValue(k, v, nil)
+			}
+			req[k] = v
+		}
+	}
+}
+
+// imagesFormat is the response_format asked of an images API that answers
+// in a link unless asked otherwise (dall-e, SenseNova's U1): url when the
+// caller asked for url, which is then answered by that link, else
+// b64_json.
+func imagesFormat(want string) string {
+	if strings.EqualFold(want, "url") {
+		return "url"
+	}
+	return "b64_json"
 }
 
 // drawOpenRouterImages asks OpenRouter's dedicated Images API, which accepts

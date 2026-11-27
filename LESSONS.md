@@ -345,6 +345,20 @@ every user.**
 is in the code standards since 10-18. See
 [Moved to the code standards](#moved-to-the-code-standards).
 
+**Nothing lands in an agent's config, or in its permissions, without
+the user asking for it.**
+- e4b7c9bfb (11-24) gave magpie-artifacts to every agent on the first
+  Sync and wrote `Artifact` into Claude Code's `permissions.deny`. Users
+  found an MCP server in OpenCode they never added, and the deny, and
+  asked why on X (xcrong, Simon Hunter). 10b81d2c9 (v0.1.4778) made it
+  opt-in from the Library's market, and took back the one added unasked
+  once, deny included, unless the user had changed it.
+- A new server, skill, hook or rule is offered (the market, an empty
+  page that leads there), never adopted. "Removed, it stays removed" does
+  not make an unasked add acceptable: the user still has to find it
+  first.
+- Seen 1× (2026-11-24).
+
 **Before deleting or overwriting a live credential, find every record that
 could match the same key.**
 - 43a65950 matched Codex accounts by display name. Two Team seats of one
@@ -768,7 +782,19 @@ started under the old one.**
   then, not in the helper every test goes through.
 - When a test is red only in a full run, bisect the tests that run
   before it (`-run '^(first half|Target)$'`) instead of rerunning.
-- Seen 2× (2026-10-17, 2026-11-15).
+- 11-27, twice. fakeReach began each internal/agent test with
+  `reach.m = nil`, while a reach probe an earlier test's Drift started
+  was still out; its answer wrote into the nil map and panicked the
+  whole package on ubuntu CI at a233f85b2 (5456743b7: reachForget waits
+  for it). pageHome's last read started a chunk write that outlived the
+  test (#4390, red on macOS CI since 10-29): the write reads HOME when
+  it runs, so it landed in the testenv HOME once `t.Setenv` gave it
+  back, or in the TempDir as it was removed. Its cleanup now waits for
+  requestDiskSaves before HOME goes back (bcb683af5).
+- A cleanup registered after `t.TempDir` and `t.Setenv` runs before
+  them; that is where a helper waits.
+- Seen 3× (2026-10-17, 2026-11-15, 2026-11-27); moved into the code
+  standards' "Whatever a test starts ends when the test does".
 
 **A request the page sends on its own is looked for in every GUI test
 that counts the page's requests, before it lands.**
